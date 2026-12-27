@@ -220,5 +220,164 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+from backend.council_packets import (
+    ASYNC_REVIEW_VERSION,
+    build_async_review_snapshot,
+    build_async_review_messages,
+    project_async_reviews,
+    build_async_synthesis_messages,
+)
+
+
+class AsyncReviewTests(unittest.TestCase):
+    def snapshot(self, responses=None, reviewers=("reviewer-b", "reviewer-a")):
+        return build_async_review_snapshot(QUESTION, RESPONSES if responses is None else responses, reviewers)
+
+    def receipt(self, snapshot, reviewer="reviewer-a", event="event-a", **changes):
+        return {"version": ASYNC_REVIEW_VERSION, "snapshot_sha256": snapshot.snapshot_sha256,
+                "event_id": event, "reviewer_id": reviewer,
+                "ranking": "Toy evaluation.\nFINAL RANKING:\n1. Response B\n2. Response A"} | changes
+
+    def test_snapshot_binding(self):
+        responses = copy.deepcopy(RESPONSES)
+        reviewers = ["reviewer-b", "reviewer-a"]
+        snap = self.snapshot(responses, reviewers)
+        digest = snap.snapshot_sha256
+        self.assertEqual(snap.expected_reviewers, ("reviewer-a", "reviewer-b"))
+        self.assertEqual(self.snapshot(reviewers=list(reversed(reviewers))), snap)
+        self.assertNotEqual(build_async_review_snapshot(QUESTION + "\n", responses, reviewers).snapshot_sha256, digest)
+        self.assertNotEqual(self.snapshot(list(reversed(responses)), reviewers).snapshot_sha256, digest)
+        self.assertNotEqual(self.snapshot(reviewers=("reviewer-a",)).snapshot_sha256, digest)
+        responses[0]["response"] += " changed"
+        reviewers.append("reviewer-c")
+        self.assertEqual(snap.responses[0][1], RESPONSES[0]["response"])
+        self.assertNotEqual(self.snapshot(responses, reviewers).snapshot_sha256, digest)
+        with self.assertRaises(AttributeError):
+            snap.question = "changed"
+        self.assertEqual(build_async_review_messages(snap), build_stage2_review_packet(QUESTION, RESPONSES))
+
+    def test_response_bounds_and_roster(self):
+        def responses(n):
+            return [{"model": f"fixture-{i}", "response": f"Answer {i}"} for i in range(n)]
+        for n in (0, 1, 27):
+            with self.assertRaises(ValueError):
+                self.snapshot(responses(n))
+        snap = self.snapshot(responses(26), ("reviewer-a",))
+        _, mapping = build_async_review_messages(snap)
+        self.assertEqual(list(mapping), [f"Response {chr(65+i)}" for i in range(26)])
+        ranking = "FINAL RANKING:\n" + "\n".join(f"{i}. {label}" for i, label in enumerate(mapping, 1))
+        self.assertEqual(project_async_reviews(snap,[self.receipt(snap, ranking=ranking)])["status"], "COMPLETE")
+        for rosters in ([], ["reviewer-a", "reviewer-a"], "reviewer-a", [True],
+                        ["bad reviewer"], ["UNKNOWN"], [{"id":"reviewer-a"}]):
+            with self.assertRaises(ValueError):
+                self.snapshot(reviewers=rosters)
+        with self.assertRaises(ValueError):
+            self.snapshot([RESPONSES[0]]*2)
+        with self.assertRaises(ValueError):
+            self.snapshot([RESPONSES[0], {"model":"x","response":1}])
+
+    def test_late_completion(self):
+        snap = self.snapshot()
+        a = self.receipt(snap)
+        b = self.receipt(snap, "reviewer-b", "event-b")
+        pending = project_async_reviews(snap, [a])
+        self.assertEqual((pending["status"], pending["pending_reviewers"], pending["aggregate_rankings"]),
+                         ("PENDING", ["reviewer-b"], []))
+        with self.assertRaises(ValueError):
+            build_async_synthesis_messages(snap, [a])
+        done = project_async_reviews(snap, [b, a])
+        self.assertEqual((done["status"], done["pending_reviewers"]), ("COMPLETE", []))
+        self.assertEqual(done["aggregate_rankings"], calculate_aggregate_rankings(done["reviews"], MAPPING))
+        self.assertEqual(build_async_synthesis_messages(snap, [b,a]),
+                         build_stage3_synthesis_messages(QUESTION, RESPONSES, done["reviews"]))
+        self.assertFalse(done["author_authenticated"] or done["operational_authority"])
+
+    def test_replay(self):
+        snap = self.snapshot()
+        a, b = self.receipt(snap), self.receipt(snap, "reviewer-b", "event-b")
+        baseline = project_async_reviews(snap,[a,b])
+        repeated = project_async_reviews(snap,[b,a,b,a,a])
+        self.assertEqual(repeated.pop("duplicate_replays"), 3)
+        baseline.pop("duplicate_replays")
+        self.assertEqual(repeated, baseline)
+
+    def test_conflicts(self):
+        snap = self.snapshot()
+        a = self.receipt(snap)
+        for peer in (dict(a, ranking="FINAL RANKING:\n1. Response A\n2. Response B"),
+                     dict(a, reviewer_id="reviewer-b"), dict(a, event_id="event-b")):
+            with self.subTest(peer=peer):
+                r = project_async_reviews(snap,[a,peer])
+                self.assertEqual((r["status"], r["reviews"], r["aggregate_rankings"]), ("HOLD", [], []))
+                self.assertEqual(r, project_async_reviews(snap,[peer,a]))
+
+    def test_malformed_peer_and_stale_peer(self):
+        snap = self.snapshot()
+        a = self.receipt(snap)
+        malformed = dict(a, ranking="Response A and Response B")
+        r = project_async_reviews(snap,[a,malformed])
+        self.assertEqual((r["status"],r["conflicting_events"],r["rejected"]),
+                         ("HOLD",["event-a"],{"MALFORMED_RANKING":1}))
+        old_snap = self.snapshot(list(reversed(RESPONSES)))
+        stale = self.receipt(old_snap)
+        r = project_async_reviews(snap,[a,stale])
+        self.assertEqual((r["status"],r["rejected"],[x["event_id"] for x in r["reviews"]]),
+                         ("PENDING",{"STALE_SNAPSHOT":1},["event-a"]))
+
+    def test_rejected_receipts(self):
+        snap = self.snapshot()
+        stale = self.receipt(self.snapshot(reviewers=("reviewer-a",)))
+        unknown = self.receipt(snap,"foreign","event-foreign")
+        malformed = [None, {}, self.receipt(snap,version=True),
+                     self.receipt(snap,snapshot_sha256="bad"),
+                     self.receipt(snap,event_id="forbidden id"),
+                     self.receipt(snap,extra="field")]
+        r=project_async_reviews(snap,[stale,unknown,*malformed])
+        self.assertEqual((r["status"],r["reviews"]),("PENDING",[]))
+        self.assertEqual(r["rejected"],{"MALFORMED":len(malformed),"STALE_SNAPSHOT":1,"UNKNOWN_REVIEWER":1})
+        with self.assertRaises(ValueError):
+            project_async_reviews(snap,None)
+
+    def test_strict_ranking(self):
+        snap=self.snapshot(reviewers=("reviewer-a",))
+        bad=["Response A and Response B","FINAL RANKING:\n1. Response A",
+             "FINAL RANKING:\n1. Response A\n2. Response A",
+             "FINAL RANKING:\n1. Response A\n2. Response C",
+             "FINAL RANKING:\n2. Response A\n1. Response B",
+             "FINAL RANKING:\n1. Response A extra\n2. Response B",
+             "FINAL RANKING:\n1. Response A\n2. Response B\nExtra",
+             "Quoted FINAL RANKING: heading\nFINAL RANKING:\n1. Response A\n2. Response B",
+             "FINAL RANKING:\u20281. Response A\u20282. Response B", None]
+        for ranking in bad:
+            r=project_async_reviews(snap,[self.receipt(snap,ranking=ranking)])
+            self.assertEqual((r["status"],r["rejected"]),("PENDING",{"MALFORMED_RANKING":1}),ranking)
+        correct="Evaluation.\r\nFINAL RANKING:\r\n1. Response A\r\n2. Response B\r\n"
+        self.assertEqual(project_async_reviews(snap,[self.receipt(snap,ranking=correct)])["status"],"COMPLETE")
+
+    def test_invalid_snapshot(self):
+        snap=self.snapshot()
+        for changed in (snap._replace(question="changed"),snap._replace(version=2),
+                        snap._replace(snapshot_sha256="0"*64),
+                        snap._replace(expected_reviewers=("reviewer-a",)),
+                        snap._replace(responses=tuple(reversed(snap.responses))), {}):
+            with self.assertRaises(ValueError):
+                project_async_reviews(changed,[])
+        with self.assertRaises(ValueError):
+            build_async_review_messages({})
+
+    def test_no_mutation(self):
+        snap=self.snapshot()
+        receipts=[self.receipt(snap),self.receipt(snap,"reviewer-b","event-b"),
+                  self.receipt(snap,"foreign","foreign-event")]
+        before=copy.deepcopy(receipts)
+        first=project_async_reviews(snap,receipts)
+        self.assertEqual((first["status"],first["rejected"]),("COMPLETE",{"UNKNOWN_REVIEWER":1}))
+        first["reviews"][0]["ranking"]="changed returned projection"
+        second=project_async_reviews(snap,receipts)
+        self.assertEqual(receipts,before)
+        self.assertNotEqual(first,second)
+
+
+
 if __name__ == "__main__":
     unittest.main()
