@@ -1,7 +1,9 @@
-"""JSON-based storage for conversations."""
+"""JSON-based storage for conversations (single-writer atomic file replacement)."""
 
 import json
 import os
+import stat
+import tempfile
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from pathlib import Path
@@ -16,6 +18,49 @@ def ensure_data_dir():
 def get_conversation_path(conversation_id: str) -> str:
     """Get the file path for a conversation."""
     return os.path.join(DATA_DIR, f"{conversation_id}.json")
+
+
+
+def _write_conversation(path: str, conversation: Dict[str, Any]):
+    """Write one complete JSON file before replacing the destination.
+
+    Single-writer assumption: this does not lock or compare-and-swap a
+    read/modify/write sequence across concurrent writers. The temporary file
+    is in the destination directory and synced before replacement. Existing
+    regular-file permission bits are preserved; newly created files use
+    tempfile's private mode. A failed write or replace leaves the old file
+    intact. Directory metadata is not explicitly fsynced.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    try:
+        existing = os.lstat(path)
+    except FileNotFoundError:
+        mode = None
+    else:
+        if not stat.S_ISREG(existing.st_mode):
+            raise ValueError("Conversation destination must be a regular file")
+        mode = stat.S_IMODE(existing.st_mode)
+
+    fd, temporary = tempfile.mkstemp(prefix=".conversation-", suffix=".tmp", dir=directory)
+    replaced = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None  # the file object now owns the descriptor
+            json.dump(conversation, f, indent=2)
+            f.flush()
+            if mode is not None:
+                os.chmod(temporary, mode)
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+        replaced = True
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if not replaced:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
 
 def create_conversation(conversation_id: str) -> Dict[str, Any]:
@@ -39,8 +84,7 @@ def create_conversation(conversation_id: str) -> Dict[str, Any]:
 
     # Save to file
     path = get_conversation_path(conversation_id)
-    with open(path, 'w') as f:
-        json.dump(conversation, f, indent=2)
+    _write_conversation(path, conversation)
 
     return conversation
 
@@ -74,8 +118,7 @@ def save_conversation(conversation: Dict[str, Any]):
     ensure_data_dir()
 
     path = get_conversation_path(conversation['id'])
-    with open(path, 'w') as f:
-        json.dump(conversation, f, indent=2)
+    _write_conversation(path, conversation)
 
 
 def list_conversations() -> List[Dict[str, Any]]:
