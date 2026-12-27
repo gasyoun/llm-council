@@ -85,3 +85,33 @@ Then open http://localhost:5173 in your browser.
 - **Frontend:** React + Vite, react-markdown for rendering
 - **Storage:** JSON files in `data/conversations/`
 - **Package Management:** uv for Python, npm for JavaScript
+
+## Offline asynchronous review helpers (opt-in)
+
+[backend/council_packets.py](backend/council_packets.py) exposes a pure API for caller-supplied reviews. It performs no model calls; the existing synchronous app is unchanged and has no asynchronous consumer wired to this API.
+
+1. `build_async_review_snapshot(question, stage1_results, expected_reviewers)` returns an immutable versioned snapshot. Its digest binds the exact question, 2–26 ordered `{"model": str, "response": str}` records with unique model labels, and a nonempty unique roster of safe reviewer IDs. Changing any of these requires a new snapshot.
+2. `build_async_review_messages(snapshot)` reuses the original review prompt; keep its label-to-model mapping coordinator-side. Labeling is not text redaction.
+3. Pass cumulative receipts to `project_async_reviews(snapshot, receipts)`. A receipt for two responses and a declared reviewer looks like:
+
+   ```python
+   receipt = {
+       "version": snapshot.version,
+       "snapshot_sha256": snapshot.snapshot_sha256,
+       "event_id": "event-a",
+       "reviewer_id": "reviewer-a",
+       "ranking": "FINAL RANKING:\n1. Response B\n2. Response A",
+   }
+   projection = project_async_reviews(snapshot, [receipt])
+   ```
+
+   Exactly these fields and a complete numbered ranking are required. Stale, malformed and unknown-reviewer receipts are rejected; exact event replay is idempotent. Conflicting bound event payloads or multiple valid events for one reviewer produce `HOLD`; missing reviewers mean `PENDING`. `COMPLETE` means only structural coverage of the declared roster.
+4. Only `COMPLETE` exposes an aggregate and permits preparation of the original chairman messages via `build_async_synthesis_messages(snapshot, receipts)`. These messages contain supplied identities and review text.
+
+Structural completion does not authenticate reviewers, prove served-model identity, certify consent or timeliness, or grant operational authority. The caller owns permissions and receipt retention.
+
+### Storage limits
+
+[Conversation storage](backend/storage.py) syncs a temporary JSON file in the destination directory before atomic replacement. A failed write or replacement preserves the previous file; directory metadata is not explicitly synced. This is a **single-writer** contract, not a lock, compare-and-swap or power-loss durability guarantee. The async helpers neither persist receipts nor coordinate concurrent admission; multi-writer serialization and durable receipt handling are not implemented here.
+
+Provider-free fixtures: [packet helpers](tests/test_council_packets.py), [atomic storage](tests/test_storage_atomic.py).
